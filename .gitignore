@@ -1,0 +1,10 @@
+build/
+build-win64/
+build-win32/
+.wcp-stage/
+*.wcp
+*.o
+*.obj
+*.log
+.cache/
+compile_commands.json

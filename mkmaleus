@@ -1,0 +1,68 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# mkmaleus: compila DXVK-Malleus x64 + x86 y empaqueta .wcp (tar + zstd) para Winlator
+set -euo pipefail
+cd "$(dirname "$(readlink -f "$0")")"
+ROOT="$PWD"
+J="${J:-4}"
+VER="3.0.2"
+NAME="dxvk-malleus-$VER"
+STAGE="$ROOT/.wcp-stage"
+OUT="$ROOT/$NAME.wcp"
+
+command -v zstd >/dev/null || { echo "FALTA zstd: pkg install zstd"; exit 1; }
+command -v meson >/dev/null || { echo "FALTA meson"; exit 1; }
+
+# Reemplaza scripts/dirs de build viejos (solo estos)
+for f in build package-native.sh package-release.sh; do
+  if [ -e "$f" ]; then echo "borrando $f"; rm -rf "$f"; fi
+done
+
+setup() {
+  if [ -f "$1/build.ninja" ]; then
+    echo "[$1] ya configurado, se reutiliza"
+  else
+    echo "[$1] meson setup"
+    meson setup "$1" --cross-file "$2" --buildtype=release --strip
+  fi
+}
+setup build-win64 build-win64.txt
+setup build-win32 build-win32.txt
+
+echo "=== ninja build-win64 ==="; ninja -C build-win64 -j"$J" -k 0
+echo "=== ninja build-win32 ==="; ninja -C build-win32 -j"$J" -k 0
+
+rm -rf "$STAGE" "$OUT"
+mkdir -p "$STAGE/system32" "$STAGE/syswow64"
+
+DLLS="d3d8:d3d8 d3d9:d3d9 d3d10:d3d10core d3d11:d3d11 dxgi:dxgi"
+FILES=""
+for p in $DLLS; do
+  dir="${p%%:*}"; dll="${p##*:}"
+  for pair in "build-win64:system32" "build-win32:syswow64"; do
+    src="${pair%%:*}/src/$dir/$dll.dll"; dst="${pair##*:}"
+    [ -f "$src" ] || { echo "FALTA $src"; exit 1; }
+    cp "$src" "$STAGE/$dst/$dll.dll"
+  done
+  FILES="$FILES $dll"
+done
+
+{
+  printf '{\n  "type": "DXVK",\n  "versionName": "malleus-%s",\n  "versionCode": 1,\n' "$VER"
+  printf '  "description": "DXVK-Malleus %s (Mali-G52, descriptor sets clasicos)",\n  "files": [\n' "$VER"
+  first=1
+  for dll in $FILES; do
+    for d in system32 syswow64; do
+      [ $first -eq 1 ] || printf ',\n'
+      first=0
+      printf '    {"source": "%s/%s.dll", "target": "${%s}/%s.dll"}' "$d" "$dll" "$d" "$dll"
+    done
+  done
+  printf '\n  ]\n}\n'
+} > "$STAGE/profile.json"
+
+tar -C "$STAGE" -cf - . | zstd -19 -q -o "$OUT"
+rm -rf "$STAGE"
+
+echo "=== contenido de $OUT ==="
+tar -I zstd -tvf "$OUT"
+ls -l "$OUT"

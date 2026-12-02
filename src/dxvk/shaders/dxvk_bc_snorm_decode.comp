@@ -1,0 +1,54 @@
+#version 450
+// DXVK-Malleus: BC4/BC5 SNORM -> RGBA8 SNORM. mode 0 = BC4S, 1 = BC5S.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform usamplerBuffer blocksBuf;
+layout(set = 0, binding = 1, rgba8_snorm) writeonly uniform image2DArray dst;
+
+layout(push_constant) uniform P {
+  uvec2 blockCount;
+  uvec2 dstOffset;
+  uvec2 dstExtent;
+  uint  srcWord;
+  uint  rowPitchWords;
+  uint  layer;
+  uint  mode;
+} pc;
+
+uint blkw(uint i) { return texelFetch(blocksBuf, int(i)).r; }
+
+float sn(uint v) { return max(float(int(v << 24) >> 24) / 127.0, -1.0); }
+
+float bc4s(uint lo, uint hi, uint i) {
+  float r0 = sn(lo & 255u), r1 = sn((lo >> 8) & 255u);
+  uint bit = 16u + 3u * i, idx;
+  if (bit + 3u <= 32u)  idx = (lo >> bit) & 7u;
+  else if (bit >= 32u)  idx = (hi >> (bit - 32u)) & 7u;
+  else                  idx = ((lo >> bit) | (hi << (32u - bit))) & 7u;
+  if (idx == 0u) return r0;
+  if (idx == 1u) return r1;
+  float fi = float(idx);
+  if (r0 > r1) return ((8.0 - fi) * r0 + (fi - 1.0) * r1) / 7.0;
+  if (idx == 6u) return -1.0;
+  if (idx == 7u) return 1.0;
+  return ((6.0 - fi) * r0 + (fi - 1.0) * r1) / 5.0;
+}
+
+void main() {
+  uvec2 blk = gl_GlobalInvocationID.xy;
+  if (any(greaterThanEqual(blk, pc.blockCount))) return;
+
+  uint wpb = pc.mode == 1u ? 4u : 2u;
+  uint base = pc.srcWord + blk.y * pc.rowPitchWords + blk.x * wpb;
+  uint w0 = blkw(base), w1 = blkw(base + 1u);
+  uint w2 = 0u, w3 = 0u;
+  if (pc.mode == 1u) { w2 = blkw(base + 2u); w3 = blkw(base + 3u); }
+
+  for (uint i = 0u; i < 16u; i++) {
+    uvec2 t = blk * 4u + uvec2(i & 3u, i >> 2);
+    if (any(greaterThanEqual(t, pc.dstExtent))) continue;
+    float r = bc4s(w0, w1, i);
+    float g = pc.mode == 1u ? bc4s(w2, w3, i) : 0.0;
+    imageStore(dst, ivec3(ivec2(pc.dstOffset + t), int(pc.layer)), vec4(r, g, 0.0, 1.0));
+  }
+}

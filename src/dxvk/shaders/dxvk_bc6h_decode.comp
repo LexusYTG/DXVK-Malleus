@@ -1,0 +1,336 @@
+#version 450
+// DXVK-Malleus: BC6H (UFLOAT/SFLOAT) -> RGBA16F. Port de BC6HDecode.hlsl (Microsoft).
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform usamplerBuffer blocksBuf;
+layout(set = 0, binding = 1, rgba16f) writeonly uniform image2DArray dst;
+
+layout(push_constant) uniform P {
+  uvec2 blockCount;
+  uvec2 dstOffset;
+  uvec2 dstExtent;
+  uint  srcWord;
+  uint  rowPitchWords;
+  uint  layer;
+  uint  mode;          // 0 = UFLOAT, 1 = SFLOAT
+} pc;
+
+uint blkw(uint i) { return texelFetch(blocksBuf, int(i)).r; }
+
+const uint cSec[32] = uint[32](
+  0xCCCCu,0x8888u,0xEEEEu,0xECC8u, 0xC880u,0xFEECu,0xFEC8u,0xEC80u,
+  0xC800u,0xFFECu,0xFE80u,0xE800u, 0xFFE8u,0xFF00u,0xFFF0u,0xF000u,
+  0xF710u,0x008Eu,0x7100u,0x08CEu, 0x008Cu,0x7310u,0x3100u,0x8CCEu,
+  0x088Cu,0x3110u,0x6666u,0x366Cu, 0x17E8u,0x0FF0u,0x718Eu,0x399Cu);
+const uint cFix[32] = uint[32](
+  15u,15u,15u,15u, 15u,15u,15u,15u, 15u,15u,15u,15u, 15u,15u,15u,15u,
+  15u,2u,8u,2u, 2u,8u,8u,15u, 2u,8u,2u,2u, 8u,8u,2u,2u);
+const uvec4 cPrec[14] = uvec4[14](
+  uvec4(10u,5u,5u,5u), uvec4(7u,6u,6u,6u), uvec4(11u,5u,4u,4u), uvec4(11u,4u,5u,4u),
+  uvec4(11u,4u,4u,5u), uvec4(9u,5u,5u,5u), uvec4(8u,6u,5u,5u), uvec4(8u,5u,6u,5u),
+  uvec4(8u,5u,5u,6u), uvec4(6u,6u,6u,6u), uvec4(10u,10u,10u,10u), uvec4(11u,9u,9u,9u),
+  uvec4(12u,8u,8u,8u), uvec4(16u,4u,4u,4u));
+const uint cMem[12] = uint[12](0x02u,0x06u,0x0Au,0x0Eu,0x12u,0x16u,0x1Au,0x1Eu,0x03u,0x07u,0x0Bu,0x0Fu);
+const int W3[8]  = int[8](0,9,18,27,37,46,55,64);
+const int W4[16] = int[16](0,4,9,13,17,21,26,30,34,38,43,47,51,55,60,64);
+
+int sx1(int c, uint prec) {
+  int p = 1 << (int(prec) - 1);
+  return ((c & p) != 0) ? ((c & (p - 1)) - p) : c;
+}
+ivec3 sxv(ivec3 c, uvec3 prec) { return ivec3(sx1(c.x, prec.x), sx1(c.y, prec.y), sx1(c.z, prec.z)); }
+
+int uq1(int c, uint prec, bool sgn) {
+  int ip = int(prec);
+  if (!sgn) {
+    if (prec < 15u && c != 0)
+      c = (c == ((1 << ip) - 1)) ? 0xFFFF : (((c << 16) + 0x8000) >> ip);
+  } else {
+    if (prec < 16u) {
+      bool s = c < 0;
+      c = abs(c);
+      if (c != 0)
+        c = (c >= ((1 << (ip - 1)) - 1)) ? 0x7FFF : (((c << 15) + 0x4000) >> (ip - 1));
+      c = s ? -c : c;
+    }
+  }
+  return c;
+}
+ivec3 unq(ivec3 c, uint prec, bool sgn) { return ivec3(uq1(c.x,prec,sgn), uq1(c.y,prec,sgn), uq1(c.z,prec,sgn)); }
+
+uint fin1(int c, bool sgn) {
+  if (!sgn) c = (c * 31) >> 6;
+  else {
+    c = (c < 0) ? -((-c * 31) >> 5) : ((c * 31) >> 5);
+    c = (c < 0) ? ((-c) | 0x8000) : c;
+  }
+  return uint(c);
+}
+
+// ---------- extraccion de endpoints (1 subset: tipos 11-14) ----------
+uvec3 ext10(uint t, uvec4 b) {
+  uvec3 ep = (uvec3(b.x) & uvec3(0x00007FE0u, 0x01FF8000u, 0xFE000000u)) >> uvec3(5u, 15u, 25u);
+  if (t == 11u) {
+    ep.b |= (b.y & 7u) << 7;
+  } else if (t == 12u) {
+    ep.rg |= (uvec2(b.y) & uvec2(0x1000u, 0x400000u)) >> uvec2(2u, 12u);
+    ep.b |= ((b.z & 1u) << 10) | ((b.y & 7u) << 7);
+  } else if (t == 13u) {
+    ep |= (uvec3(b.y) & uvec3(0x800u, 0x200000u, 0x80000000u)) >> uvec3(0u, 10u, 20u);
+    ep.rg |= (uvec2(b.y) & uvec2(0x1000u, 0x400000u)) >> uvec2(2u, 12u);
+    ep.b |= ((b.z & 1u) << 10) | ((b.y & 7u) << 7);
+  } else {
+    ep.rb |= (uvec2(b.y) & uvec2(0x1F80u, 7u)) << uvec2(3u, 7u);
+    ep.gb |= (uvec2(b.y) & uvec2(0x7E0000u, 0xF8000000u)) >> uvec2(7u, 17u);
+    ep.b |= (b.z & 1u) << 15;
+  }
+  return ep;
+}
+uvec3 ext11(uint t, uvec4 b) {
+  uvec3 ep;
+  if (t == 11u) {
+    ep = (uvec3(b.y) & uvec3(0x1FF8u, 0x7FE000u, 0xFF800000u)) >> uvec3(3u, 13u, 23u);
+    ep.b |= (b.z & 1u) << 9;
+  } else if (t == 12u) {
+    ep = (uvec3(b.y) & uvec3(0xFF8u, 0x3FE000u, 0xFF800000u)) >> uvec3(3u, 13u, 23u);
+  } else if (t == 13u) {
+    ep = (uvec3(b.y) & uvec3(0x7F8u, 0x1FE000u, 0x7F800000u)) >> uvec3(3u, 13u, 23u);
+  } else {
+    ep = (uvec3(b.y) & uvec3(0x78u, 0x1E000u, 0x7800000u)) >> uvec3(3u, 13u, 23u);
+  }
+  return ep;
+}
+
+// ---------- extraccion de endpoints (2 subsets: tipos 1-10) ----------
+uvec3 ext20(uint t, uvec4 b) {
+  uvec3 std = (uvec3(b.x) & uvec3(0x00007FE0u, 0x01FF8000u, 0xFE000000u)) >> uvec3(5u, 15u, 25u);
+  uvec3 ep = std;
+  if (t == 1u) { ep.b |= (b.y & 7u) << 7; }
+  else if (t == 2u) ep = (uvec3(b.x) & uvec3(0xFE0u, 0x3F8000u, 0xFE000000u)) >> uvec3(5u, 15u, 25u);
+  else if (t == 3u) {
+    ep.rb |= (uvec2(b.y) & uvec2(0x100u, 7u)) << uvec2(1u, 7u);
+    ep.gb |= (uvec2(b.y) & uvec2(0x20000u, 0x8000000u)) >> uvec2(8u, 18u);
+  } else if (t == 4u) {
+    ep.rb |= (uvec2(b.y) & uvec2(0x80u, 7u)) << uvec2(2u, 7u);
+    ep.gb |= (uvec2(b.y) & uvec2(0x40000u, 0x8000000u)) >> uvec2(9u, 18u);
+  } else if (t == 5u) {
+    ep.rb |= (uvec2(b.y) & uvec2(0x80u, 7u)) << uvec2(2u, 7u);
+    ep.gb |= (uvec2(b.y) & uvec2(0x20000u, 0x10000000u)) >> uvec2(8u, 19u);
+  } else if (t == 6u) {
+    ep = (uvec3(b.x) & uvec3(0x3FE0u, 0xFF8000u, 0xFE000000u)) >> uvec3(5u, 15u, 25u);
+    ep.b |= (b.y & 3u) << 7;
+  } else if (t == 7u || t == 8u || t == 9u) {
+    ep = (uvec3(b.x) & uvec3(0x1FE0u, 0x7F8000u, 0xFE000000u)) >> uvec3(5u, 15u, 25u);
+    ep.b |= (b.y & 1u) << 7;
+  } else {
+    ep = (uvec3(b.x) & uvec3(0x7E0u, 0x1F8000u, 0x7E000000u)) >> uvec3(5u, 15u, 25u);
+  }
+  return ep;
+}
+uvec3 ext21(uint t, uvec4 b) {
+  uvec3 m;
+  if      (t == 1u)  m = uvec3(0xF8u,  0x3E000u, 0xF800000u);
+  else if (t == 2u)  m = uvec3(0x1F8u, 0x7E000u, 0x1F800000u);
+  else if (t == 3u)  m = uvec3(0xF8u,  0x1E000u, 0x7800000u);
+  else if (t == 4u)  m = uvec3(0x78u,  0x3E000u, 0x7800000u);
+  else if (t == 5u)  m = uvec3(0x78u,  0x1E000u, 0xF800000u);
+  else if (t == 6u)  m = uvec3(0xF8u,  0x3E000u, 0xF800000u);
+  else if (t == 7u)  m = uvec3(0x1F8u, 0x3E000u, 0xF800000u);
+  else if (t == 8u)  m = uvec3(0xF8u,  0x7E000u, 0xF800000u);
+  else if (t == 9u)  m = uvec3(0xF8u,  0x3E000u, 0x1F800000u);
+  else               m = uvec3(0x1F8u, 0x7E000u, 0x1F800000u);
+  return (uvec3(b.y) & m) >> uvec3(3u, 13u, 23u);
+}
+uvec3 ext22(uint t, uvec4 b) {
+  uvec3 ep;
+  if (t == 1u) {
+    ep = (b.zyy & uvec3(0x3Eu, 0x1E00u, 0xE0000000u)) >> uvec3(1u, 9u, 29u);
+    ep.gb |= (uvec2(b.x) & uvec2(4u, 8u)) << uvec2(2u, 1u);
+    ep.b |= (b.z & 1u) << 3;
+  } else if (t == 2u) {
+    ep = (b.zyy & uvec3(0x7Eu, 0x1E00u, 0xE0000000u)) >> uvec3(1u, 9u, 29u);
+    ep.gb |= ((uvec2(b.x) & uvec2(0x1000000u, 0x4000u)) >> uvec2(20u, 10u))
+           | ((uvec2(b.x, b.z) & uvec2(4u, 1u)) << 3);
+    ep.b |= (b.x & 0x400000u) >> 17;
+  } else if (t == 3u) {
+    ep = (b.zyy & uvec3(0x3Eu, 0x1E00u, 0xE0000000u)) >> uvec3(1u, 9u, 29u);
+    ep.b |= (b.z & 1u) << 3;
+  } else if (t == 4u) {
+    ep = (b.zzy & uvec3(0x1Eu, 0x800u, 0xE0000000u)) >> uvec3(1u, 7u, 29u);
+    ep.g |= (b.y & 0x1E00u) >> 9;
+    ep.b |= (b.z & 1u) << 3;
+  } else if (t == 5u) {
+    ep = (b.zyy & uvec3(0x1Eu, 0x1E00u, 0xE0000000u)) >> uvec3(1u, 9u, 29u);
+    ep.b |= ((b.y & 0x100u) >> 4) | ((b.z & 1u) << 3);
+  } else if (t == 6u) {
+    ep = (b.zyy & uvec3(0x3Eu, 0x1E00u, 0xE0000000u)) >> uvec3(1u, 9u, 29u);
+    ep.gb |= (uvec2(b.x) & uvec2(0x1000000u, 0x4000u)) >> uvec2(20u, 10u);
+    ep.b |= (b.z & 1u) << 3;
+  } else if (t == 7u) {
+    ep = (b.zyy & uvec3(0x7Eu, 0x1E00u, 0xE0000000u)) >> uvec3(1u, 9u, 29u);
+    ep.gb |= (uvec2(b.x) & uvec2(0x1000000u, 0x4000u)) >> uvec2(20u, 10u);
+    ep.b |= (b.z & 1u) << 3;
+  } else if (t == 8u) {
+    ep = (b.zyy & uvec3(0x3Eu, 0x1E00u, 0xE0000000u)) >> uvec3(1u, 9u, 29u);
+    ep.gb |= (uvec2(b.x) & uvec2(0x1000000u, 0x4000u)) >> uvec2(20u, 10u);
+    ep.g |= (b.x & 0x800000u) >> 18;
+    ep.b |= (b.z & 1u) << 3;
+  } else if (t == 9u) {
+    ep = (b.zyy & uvec3(0x3Eu, 0x1E00u, 0xE0000000u)) >> uvec3(1u, 9u, 29u);
+    ep.gb |= (uvec2(b.x) & uvec2(0x1000000u, 0x4000u)) >> uvec2(20u, 10u);
+    ep.b |= ((b.x & 0x800000u) >> 18) | ((b.z & 1u) << 3);
+  } else {
+    ep = (b.zyy & uvec3(0x7Eu, 0x1E00u, 0xE0000000u)) >> uvec3(1u, 9u, 29u);
+    ep.gb |= ((uvec2(b.x) & uvec2(0x1000000u, 0x4000u)) >> uvec2(20u, 10u))
+           | ((uvec2(b.x) & uvec2(0x200000u, 0x400000u)) >> uvec2(16u, 17u));
+    ep.b |= (b.z & 1u) << 3;
+  }
+  return ep;
+}
+uvec3 ext23(uint t, uvec4 b) {
+  uvec3 ep;
+  if (t == 1u) {
+    ep = (b.zyz & uvec3(0xF80u, 0x780000u, 0x1000u)) >> uvec3(7u, 19u, 9u);
+    ep.gb |= (uvec2(b.y) & uvec2(0x100u, 0x40000u)) >> uvec2(4u, 18u);
+    ep.b |= (b.x & 0x10u) | ((b.y & 0x10000000u) >> 27) | ((b.z & 0x40u) >> 4);
+  } else if (t == 2u) {
+    ep = (b.zyx & uvec3(0x1F80u, 0x780000u, 0x800000u)) >> uvec3(7u, 19u, 21u);
+    ep.gb |= (uvec2(b.x, b.y) & uvec2(0x18u, 2u)) << uvec2(1u, 4u);
+    ep.b |= ((b.y & 4u) << 2) | ((b.y & 1u) << 3) | ((b.x & 0x3000u) >> 12);
+  } else if (t == 3u) {
+    ep = (b.zyz & uvec3(0xF80u, 0x780000u, 0x1000u)) >> uvec3(7u, 19u, 9u);
+    ep.b |= ((b.y & 0x40000u) >> 18) | ((b.z & 0x40u) >> 4) | ((b.y & 0x10000000u) >> 27);
+  } else if (t == 4u) {
+    ep = (b.zyz & uvec3(0x780u, 0x780000u, 0x1000u)) >> uvec3(7u, 19u, 9u);
+    ep.gb |= (uvec2(b.y, b.z) & uvec2(0x100u, 0x40u)) >> 4;
+    ep.b |= ((b.z & 0x20u) >> 5) | ((b.y & 0x10000000u) >> 27);
+  } else if (t == 5u) {
+    ep = (b.zyz & uvec3(0x780u, 0x780000u, 0x1000u)) >> uvec3(7u, 19u, 9u);
+    ep.b |= ((b.y & 0x40000u) >> 18) | ((b.z & 0x800u) >> 7) | ((b.z & 0x60u) >> 4);
+  } else if (t == 6u) {
+    ep = (b.zyz & uvec3(0xF80u, 0x780000u, 0x1000u)) >> uvec3(7u, 19u, 9u);
+    ep.gb |= (uvec2(b.y) & uvec2(0x100u, 0x10000000u)) >> uvec2(4u, 27u);
+    ep.b |= ((b.y & 0x40000u) >> 18) | ((b.y & 4u) << 2) | ((b.z & 0x40u) >> 4);
+  } else if (t == 7u) {
+    ep = (b.zyx & uvec3(0x1F80u, 0x780000u, 0x800000u)) >> uvec3(7u, 19u, 21u);
+    ep.gb |= (uvec2(b.x, b.y) & uvec2(0x2000u, 0x40000u)) >> uvec2(9u, 18u);
+    ep.b |= ((b.y & 0x10000000u) >> 27) | ((b.y & 6u) << 2);
+  } else if (t == 8u) {
+    ep = (b.zyz & uvec3(0xF80u, 0x780000u, 0x1000u)) >> uvec3(7u, 19u, 9u);
+    ep.gb |= ((uvec2(b.y) & uvec2(2u, 4u)) << uvec2(4u, 2u))
+           | ((uvec2(b.y, b.z) & uvec2(0x100u, 0x40u)) >> 4);
+    ep.b |= ((b.y & 0x10000000u) >> 27) | ((b.x & 0x2000u) >> 13);
+  } else if (t == 9u) {
+    ep = (b.zyz & uvec3(0xF80u, 0x780000u, 0x1000u)) >> uvec3(7u, 19u, 9u);
+    ep.gb |= (uvec2(b.y) & uvec2(0x100u, 0x40000u)) >> uvec2(4u, 18u);
+    ep.b |= ((b.z & 0x40u) >> 4) | ((b.y & 2u) << 4) | ((b.y & 4u) << 2) | ((b.x & 0x2000u) >> 12);
+  } else {
+    ep = (b.zyx & uvec3(0x1F80u, 0x780000u, 0x800000u)) >> uvec3(7u, 19u, 21u);
+    ep.gb |= (uvec2(b.x) & uvec2(0x800u, 0x3000u)) >> uvec2(7u, 12u);
+    ep.g |= (b.x & 0x80000000u) >> 26;
+    ep.b |= ((b.y & 2u) << 4) | ((b.y & 4u) << 2) | ((b.y & 1u) << 3);
+  }
+  return ep;
+}
+
+uint idxOne(uint x, uint y, uvec4 b) {
+  if (x == 0u && y == 0u) return (b.z >> 1) & 7u;
+  if (y < 2u) return (b.z >> (y * 16u + x * 4u)) & 15u;
+  return (b.w >> ((y - 2u) * 16u + x * 4u)) & 15u;
+}
+uint idxTwo(uint x, uint y, uint part, uvec4 b) {
+  if (x == 0u && y == 0u) return (b.z >> 18) & 3u;
+  uint i = y * 4u + x;
+  uint f = cFix[part];
+  if (i < f) {
+    if (i < 5u) return (b.z >> (i * 3u + 17u)) & 7u;
+    return (b.w >> (i * 3u - 15u)) & 7u;
+  }
+  if (i == f) {
+    if (i < 5u) return (b.z >> (i * 3u + 17u)) & 3u;
+    return (b.w >> (i * 3u - 15u)) & 3u;
+  }
+  if (i < 5u) return (b.z >> (i * 3u + 16u)) & 7u;
+  if (i > 5u) return (b.w >> (i * 3u - 16u)) & 7u;
+  return ((b.z >> 31) & 1u) | ((b.w << 1) & 6u);
+}
+
+void main() {
+  uvec2 blk = gl_GlobalInvocationID.xy;
+  if (any(greaterThanEqual(blk, pc.blockCount))) return;
+
+  uint base = pc.srcWord + blk.y * pc.rowPitchWords + blk.x * 4u;
+  uvec4 b = uvec4(blkw(base), blkw(base + 1u), blkw(base + 2u), blkw(base + 3u));
+  bool sgn = pc.mode == 1u;
+
+  int mi = -1;
+  uint t2 = b.x & 3u;
+  if (t2 == 0u) mi = 0;
+  else if (t2 == 1u) mi = 1;
+  else {
+    uint t5 = b.x & 0x1Fu;
+    for (int k = 0; k < 12; k++) if (t5 == cMem[k]) { mi = k + 2; break; }
+  }
+
+  ivec3 ep[4];
+  uint type = 0u;
+  bool one = false;
+  uvec4 prec = uvec4(0u);
+
+  if (mi >= 0) {
+    type = uint(mi) + 1u;
+    prec = cPrec[mi];
+    bool transformed = !(mi == 9 || mi == 10);
+    one = type > 10u;
+
+    if (one) {
+      ep[0] = ivec3(ext10(type, b));
+      ep[1] = ivec3(ext11(type, b));
+      ep[2] = ivec3(0); ep[3] = ivec3(0);
+    } else {
+      ep[0] = ivec3(ext20(type, b));
+      ep[1] = ivec3(ext21(type, b));
+      ep[2] = ivec3(ext22(type, b));
+      ep[3] = ivec3(ext23(type, b));
+    }
+
+    if (sgn) ep[0] = sxv(ep[0], uvec3(prec.x));
+    ivec3 e0 = ep[0];
+
+    for (int k = 1; k < 4; k++) {
+      if (k == 1 || !one) {
+        if (transformed || sgn) ep[k] = sxv(ep[k], prec.yzw);
+        if (transformed) ep[k] += e0;
+      }
+    }
+    for (int k = 0; k < 4; k++) ep[k] = unq(ep[k], prec.x, sgn);
+  }
+
+  uint bcPart = (b.z & 0x0003E000u) >> 13;
+
+  for (uint i = 0u; i < 16u; i++) {
+    uvec2 t = blk * 4u + uvec2(i & 3u, i >> 2);
+    if (any(greaterThanEqual(t, pc.dstExtent))) continue;
+
+    vec4 o = vec4(0.0, 0.0, 0.0, 1.0);
+    if (mi >= 0) {
+      uint x = i & 3u, y = i >> 2;
+      int w;
+      uint epi = 0u;
+      if (one) {
+        w = W4[idxOne(x, y, b)];
+      } else {
+        uint bit = (cSec[bcPart] >> (y * 4u + x)) & 1u;
+        epi = bit * 2u;
+        w = W3[idxTwo(x, y, bcPart, b)];
+      }
+      ivec3 low = ep[epi], high = ep[epi + 1u];
+      ivec3 c = ((low << 6) + (high - low) * w + 32) >> 6;
+      uint r = fin1(c.x, sgn), g = fin1(c.y, sgn), bl = fin1(c.z, sgn);
+      vec2 rg = unpackHalf2x16(r | (g << 16));
+      vec2 ba = unpackHalf2x16(bl | (0x3C00u << 16));
+      o = vec4(rg, ba);
+    }
+    imageStore(dst, ivec3(ivec2(pc.dstOffset + t), int(pc.layer)), o);
+  }
+}
