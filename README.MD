@@ -4,7 +4,7 @@ DXVK 3.0.2 modificado para que funcione en GPUs **Mali-G52** (Bifrost, Vulkan 1.
 
 DXVK original asume funciones de Vulkan que la G52 no tiene y por eso se rompe o directamente no arranca. Este fork reemplaza esas funciones por otros caminos que dan el mismo resultado visual, sin degradar.
 
-**Estado:** compila para x64 y x86. Todavía no probado en Winlator.
+**Estado:** compila para x64 y x86.
 
 ## Qué cambia respecto a DXVK
 
